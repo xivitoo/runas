@@ -237,9 +237,6 @@ export const MainCanvas: React.FC<MainCanvasProps> = ({
         ctx.beginPath();
         ctx.arc(x, y, r - 2, 0, Math.PI * 2);
         ctx.clip();
-        if ('filter' in ctx) {
-          ctx.filter = dimmed ? 'grayscale(100%)' : 'none';
-        }
         ctx.drawImage(img, x - (r - 2), y - (r - 2), (r - 2) * 2, (r - 2) * 2);
         ctx.restore();
       } else {

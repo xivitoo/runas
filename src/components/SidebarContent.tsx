@@ -145,7 +145,7 @@ export const SidebarContent: React.FC<SidebarContentProps> = ({
             src={getItemIconUrl(ddragon.meta.version, item.image)}
             alt={item.name}
             referrerPolicy="no-referrer"
-            className="mono-filter h-10 w-10 shrink-0 rounded-lg border border-neutral-200 object-cover dark:border-neutral-800"
+            className="h-10 w-10 shrink-0 rounded-lg border border-neutral-200 object-cover dark:border-neutral-800"
           />
           <div className="min-w-0 flex-1">
             <div className="truncate text-xs font-semibold text-neutral-950 dark:text-neutral-50">
@@ -318,7 +318,7 @@ export const SidebarContent: React.FC<SidebarContentProps> = ({
                           src={getSummonerIconUrl(ddragon.meta.version, spell.image)}
                           alt={spell.name}
                           referrerPolicy="no-referrer"
-                          className="mono-filter h-9 w-9 shrink-0 rounded-lg border border-neutral-200 object-cover dark:border-neutral-800"
+                          className="h-9 w-9 shrink-0 rounded-lg border border-neutral-200 object-cover dark:border-neutral-800"
                         />
                         <span className="truncate text-xs font-semibold text-neutral-950 dark:text-neutral-50">
                           {spell.name}
