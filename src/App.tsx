@@ -596,7 +596,12 @@ export default function App() {
               </div>
 
               <div className="pointer-events-auto font-mono-tabular flex min-h-[40px] items-center gap-2 rounded-2xl bg-white/92 px-3.5 text-xs text-neutral-700 shadow-md ring-1 ring-black/10 backdrop-blur-md dark:bg-[#171717]/92 dark:text-neutral-300 dark:ring-white/15">
-                <span>Parche {builds.patch}</span>
+                <span>
+                  Parche {builds.patch}
+                  {builds.usedPreviousPatch && builds.dataPatch
+                    ? ` (datos ${builds.dataPatch})`
+                    : ''}
+                </span>
                 <span aria-hidden="true">·</span>
                 <span>{builds.totalMatchesAnalyzed} partidas</span>
                 {!isOnline && (

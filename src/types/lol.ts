@@ -70,6 +70,8 @@ export interface CompositionEntry {
 
 export interface BuildsDataset {
   patch: string;
+  dataPatch?: string;
+  usedPreviousPatch?: boolean;
   updatedAt: string;
   region?: string;
   totalMatchesAnalyzed: number;

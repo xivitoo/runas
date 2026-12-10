@@ -6,7 +6,7 @@ on:
       - main
   workflow_dispatch:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 6,18 * * *'
 
 permissions:
   contents: read
@@ -28,10 +28,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Instalar dependencias
-        run: npm ci || npm install
+        run: npm install --no-audit --no-fund
 
       - name: Recolectar datos reales (Data Dragon es_ES + Riot API)
         env:

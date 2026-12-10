@@ -145,7 +145,8 @@ async function fetchAndCacheDataDragon() {
   console.log('[DataDragon] Obteniendo última versión...');
   const versions = await fetchJsonPublic('https://ddragon.leagueoflegends.com/api/versions.json');
   const version = versions[0];
-  console.log(`[DataDragon] Versión actual: ${version}`);
+  const previousVersion = versions[1] || null;
+  console.log(`[DataDragon] Versión actual: ${version}${previousVersion ? ` (anterior: ${previousVersion})` : ''}`);
 
   const base = `https://ddragon.leagueoflegends.com/cdn/${version}/data/es_ES`;
   const [championRaw, itemRaw, runesRaw, summonerRaw] = await Promise.all([
@@ -241,7 +242,7 @@ async function fetchAndCacheDataDragon() {
     `[DataDragon] Cacheado: ${Object.keys(champions).length} campeones, ${Object.keys(items).length} objetos, ${runes.length} árboles de runas, ${Object.keys(summoners).length} hechizos.`
   );
 
-  return { version, champions, items, runes, summoners };
+  return { version, previousVersion, champions, items, runes, summoners };
 }
 
 function isBootsItem(item) {
@@ -304,7 +305,14 @@ function scoreOption(wins, matches) {
   return matches * (0.45 + wr * 0.85);
 }
 
-async function collectRiotMatches(limiter, targetPatchPrefix) {
+const MIN_CURRENT_PATCH_MATCHES = Number.parseInt(process.env.MIN_CURRENT_PATCH_MATCHES || '20', 10);
+
+async function collectRiotMatches(limiter, currentVersion, previousVersion) {
+  const currentPatchPrefix = currentVersion.split('.').slice(0, 2).join('.');
+  const previousPatchPrefix = previousVersion
+    ? previousVersion.split('.').slice(0, 2).join('.')
+    : null;
+
   const platformBase = `https://${PLATFORM_REGION}.api.riotgames.com`;
   const regionalBase = `https://${REGIONAL_ROUTING}.api.riotgames.com`;
 
@@ -366,9 +374,15 @@ async function collectRiotMatches(limiter, targetPatchPrefix) {
   }
 
   const matchIds = [...matchIdSet].slice(0, MAX_TOTAL_MATCHES);
-  console.log(`[RiotAPI] Descargando ${matchIds.length} partidas únicas (parche ${targetPatchPrefix})...`);
+  console.log(
+    `[RiotAPI] Descargando ${matchIds.length} partidas únicas (parche ${currentPatchPrefix}${
+      previousPatchPrefix ? `, respaldo ${previousPatchPrefix}` : ''
+    })...`
+  );
 
-  const validMatches = [];
+  const currentMatches = [];
+  const previousMatches = [];
+
   for (let i = 0; i < matchIds.length; i++) {
     const matchId = matchIds[i];
     try {
@@ -377,26 +391,54 @@ async function collectRiotMatches(limiter, targetPatchPrefix) {
       if (!info) continue;
       if ((info.gameDuration || 0) < MIN_GAME_DURATION_SECONDS) continue;
 
+      const participants = Array.isArray(info.participants) ? info.participants : [];
+      if (participants.length !== 10) continue;
+
       const gamePatchPrefix = String(info.gameVersion || '')
         .split('.')
         .slice(0, 2)
         .join('.');
-      if (gamePatchPrefix !== targetPatchPrefix) continue;
 
-      const participants = Array.isArray(info.participants) ? info.participants : [];
-      if (participants.length !== 10) continue;
-
-      validMatches.push(match);
+      if (gamePatchPrefix === currentPatchPrefix) {
+        currentMatches.push(match);
+      } else if (previousPatchPrefix && gamePatchPrefix === previousPatchPrefix) {
+        previousMatches.push(match);
+      }
     } catch (err) {
       console.warn(`[RiotAPI] Error en partida ${matchId}:`, err.message);
     }
 
     if ((i + 1) % 25 === 0) {
-      console.log(`[RiotAPI] Progreso descargas: ${i + 1}/${matchIds.length} (válidas: ${validMatches.length})`);
+      console.log(
+        `[RiotAPI] Progreso descargas: ${i + 1}/${matchIds.length} (actual: ${currentMatches.length}, anterior: ${previousMatches.length})`
+      );
     }
   }
 
-  return validMatches;
+  if (currentMatches.length >= MIN_CURRENT_PATCH_MATCHES) {
+    return {
+      matches: currentMatches,
+      dataPatch: currentVersion,
+      usedPreviousPatch: false,
+    };
+  }
+
+  if (previousMatches.length > 0) {
+    console.log(
+      `[Fallback Parche] Parche actual (${currentPatchPrefix}) solo tiene ${currentMatches.length} partidas (< ${MIN_CURRENT_PATCH_MATCHES}). Usando ${previousMatches.length} partidas reales del parche anterior (${previousPatchPrefix}).`
+    );
+    return {
+      matches: previousMatches,
+      dataPatch: previousVersion,
+      usedPreviousPatch: true,
+    };
+  }
+
+  return {
+    matches: currentMatches,
+    dataPatch: currentVersion,
+    usedPreviousPatch: false,
+  };
 }
 
 function aggregateMatches(matches, ddragon) {
@@ -730,7 +772,6 @@ function aggregateMatches(matches, ddragon) {
 async function main() {
   await ensureDirs();
   const ddragon = await fetchAndCacheDataDragon();
-  const patchPrefix = ddragon.version.split('.').slice(0, 2).join('.');
 
   if (!RIOT_API_KEY) {
     console.warn(
@@ -764,6 +805,8 @@ async function main() {
 
     const baseline = {
       patch: ddragon.version,
+      dataPatch: ddragon.version,
+      usedPreviousPatch: false,
       updatedAt: new Date().toISOString(),
       region: PLATFORM_REGION.toUpperCase(),
       totalMatchesAnalyzed: 0,
@@ -776,10 +819,16 @@ async function main() {
   }
 
   const limiter = new RiotRateLimiter();
-  const validMatches = await collectRiotMatches(limiter, patchPrefix);
-  console.log(`[Agregador] Procesando ${validMatches.length} partidas válidas del parche ${patchPrefix}...`);
+  const { matches: validMatches, dataPatch, usedPreviousPatch } = await collectRiotMatches(
+    limiter,
+    ddragon.version,
+    ddragon.previousVersion
+  );
+  console.log(`[Agregador] Procesando ${validMatches.length} partidas válidas (datos parche ${dataPatch})...`);
 
   const { builds, championDetails } = aggregateMatches(validMatches, ddragon);
+  builds.dataPatch = dataPatch;
+  builds.usedPreviousPatch = usedPreviousPatch;
 
   await fs.writeFile(path.join(DATA_DIR, 'builds.json'), JSON.stringify(builds));
   await Promise.all(
@@ -789,7 +838,7 @@ async function main() {
   );
 
   console.log(
-    `[OK] Exportado builds.json (${builds.totalMatchesAnalyzed} partidas, ${builds.compositions.length} composiciones reales).`
+    `[OK] Exportado builds.json (${builds.totalMatchesAnalyzed} partidas, parche datos ${dataPatch}, ${builds.compositions.length} composiciones reales).`
   );
 }
 
