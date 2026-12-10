@@ -13,13 +13,15 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const DATA_DIR = path.join(ROOT_DIR, 'public', 'data');
 const DDRAGON_DIR = path.join(DATA_DIR, 'ddragon');
 const CHAMPIONS_DETAIL_DIR = path.join(DATA_DIR, 'champions');
+const CACHE_DIR = path.join(ROOT_DIR, '.cache');
+const MATCH_CACHE_PATH = path.join(CACHE_DIR, 'match-cache.json');
 
 const RIOT_API_KEY = process.env.RIOT_API_KEY?.trim() || '';
 const PLATFORM_REGION = (process.env.PLATFORM_REGION || 'euw1').trim().toLowerCase();
 const REGIONAL_ROUTING = (process.env.REGIONAL_ROUTING || 'europe').trim().toLowerCase();
-const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '65', 10);
+const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '250', 10);
 const MATCHES_PER_PLAYER = Number.parseInt(process.env.MATCHES_PER_PLAYER || '20', 10);
-const MAX_TOTAL_MATCHES = Number.parseInt(process.env.MAX_TOTAL_MATCHES || '600', 10);
+const MAX_TOTAL_MATCHES = Number.parseInt(process.env.MAX_TOTAL_MATCHES || '3000', 10);
 
 const VALID_ROLES = ['TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'];
 const MIN_GAME_DURATION_SECONDS = 300;
@@ -139,6 +141,7 @@ async function ensureDirs() {
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.mkdir(DDRAGON_DIR, { recursive: true });
   await fs.mkdir(CHAMPIONS_DETAIL_DIR, { recursive: true });
+  await fs.mkdir(CACHE_DIR, { recursive: true });
 }
 
 async function fetchAndCacheDataDragon() {
@@ -305,13 +308,139 @@ function scoreOption(wins, matches) {
   return matches * (0.45 + wr * 0.85);
 }
 
-const MIN_CURRENT_PATCH_MATCHES = Number.parseInt(process.env.MIN_CURRENT_PATCH_MATCHES || '500', 10);
+const MIN_CURRENT_PATCH_MATCHES = Number.parseInt(process.env.MIN_CURRENT_PATCH_MATCHES || '1500', 10);
+
+function extractCompactMatch(match, patchPrefix) {
+  const info = match.info;
+  const matchId = match.metadata?.matchId || `${info.platformId || ''}_${info.gameId || ''}`;
+  const participants = (info.participants || []).map((p) => {
+    const styles = p.perks?.styles || [];
+    const primary = styles[0];
+    const secondary = styles[1];
+    const statPerks = p.perks?.statPerks;
+    const runes =
+      primary?.style &&
+      Array.isArray(primary.selections) &&
+      primary.selections.length >= 4 &&
+      secondary?.style &&
+      Array.isArray(secondary.selections) &&
+      secondary.selections.length >= 2 &&
+      statPerks
+        ? {
+            primaryStyle: primary.style,
+            primaryPerks: primary.selections.slice(0, 4).map((s) => s.perk),
+            subStyle: secondary.style,
+            subPerks: secondary.selections.slice(0, 2).map((s) => s.perk),
+            statShards: [statPerks.offense, statPerks.flex, statPerks.defense].filter(Boolean),
+          }
+        : null;
+
+    return {
+      championId: p.championId,
+      championName: p.championName,
+      teamId: p.teamId,
+      win: Boolean(p.win),
+      teamPosition: p.teamPosition,
+      summoner1Id: p.summoner1Id,
+      summoner2Id: p.summoner2Id,
+      items: [p.item0, p.item1, p.item2, p.item3, p.item4, p.item5].filter(
+        (id) => typeof id === 'number' && id > 0
+      ),
+      runes: runes && runes.statShards.length === 3 ? runes : null,
+    };
+  });
+
+  return {
+    matchId,
+    patchPrefix,
+    gameCreation: info.gameCreation || 0,
+    participants,
+  };
+}
+
+async function loadPrunedMatchCache(currentPatchPrefix, previousPatchPrefix) {
+  const cacheMap = new Map();
+  let totalLoaded = 0;
+  let prunedOld = 0;
+
+  try {
+    const raw = await fs.readFile(MATCH_CACHE_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed?.matches) ? parsed.matches : [];
+    totalLoaded = list.length;
+
+    for (const m of list) {
+      if (!m?.matchId || !m?.patchPrefix || !Array.isArray(m.participants)) continue;
+      const keep =
+        m.patchPrefix === currentPatchPrefix ||
+        (previousPatchPrefix && m.patchPrefix === previousPatchPrefix);
+      if (keep) {
+        cacheMap.set(m.matchId, m);
+      } else {
+        prunedOld += 1;
+      }
+    }
+  } catch {
+    // Sin caché previa todavía
+  }
+
+  if (totalLoaded > 0) {
+    console.log(
+      `[Caché] Cargadas ${cacheMap.size} partidas vigentes (${currentPatchPrefix}${
+        previousPatchPrefix ? ` / ${previousPatchPrefix}` : ''
+      }). Eliminadas ${prunedOld} partidas de parches antiguos.`
+    );
+  }
+
+  return cacheMap;
+}
+
+async function saveMatchCache(cacheMap, currentPatchPrefix, previousPatchPrefix) {
+  const all = [...cacheMap.values()];
+  const current = all
+    .filter((m) => m.patchPrefix === currentPatchPrefix)
+    .sort((a, b) => (b.gameCreation || 0) - (a.gameCreation || 0));
+  const previous = previousPatchPrefix
+    ? all
+        .filter((m) => m.patchPrefix === previousPatchPrefix)
+        .sort((a, b) => (b.gameCreation || 0) - (a.gameCreation || 0))
+    : [];
+
+  // Conservar como máximo MAX_TOTAL_MATCHES partidas priorizando parche actual y luego el anterior
+  const retainedCurrent = current.slice(0, MAX_TOTAL_MATCHES);
+  const remainingSlots = Math.max(0, MAX_TOTAL_MATCHES - retainedCurrent.length);
+  const retainedPrevious = previous.slice(0, remainingSlots);
+  const retained = [...retainedCurrent, ...retainedPrevious];
+
+  await fs.writeFile(
+    MATCH_CACHE_PATH,
+    JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      patches: [currentPatchPrefix, previousPatchPrefix].filter(Boolean),
+      matches: retained,
+    })
+  );
+
+  return { currentMatches: retainedCurrent, previousMatches: retainedPrevious };
+}
 
 async function collectRiotMatches(limiter, currentVersion, previousVersion) {
   const currentPatchPrefix = currentVersion.split('.').slice(0, 2).join('.');
   const previousPatchPrefix = previousVersion
     ? previousVersion.split('.').slice(0, 2).join('.')
     : null;
+
+  const cacheMap = await loadPrunedMatchCache(currentPatchPrefix, previousPatchPrefix);
+  let existingCurrentCount = 0;
+  for (const m of cacheMap.values()) {
+    if (m.patchPrefix === currentPatchPrefix) existingCurrentCount += 1;
+  }
+
+  if (existingCurrentCount >= MIN_CURRENT_PATCH_MATCHES) {
+    console.log(
+      `[Caché] Ya existen ${existingCurrentCount} partidas del parche actual (${currentPatchPrefix}). Buscando únicamente partidas nuevas recientes...`
+    );
+  }
 
   const platformBase = `https://${PLATFORM_REGION}.api.riotgames.com`;
   const regionalBase = `https://${REGIONAL_ROUTING}.api.riotgames.com`;
@@ -355,10 +484,10 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
   }
 
   console.log(`[RiotAPI] ${puuids.length} jugadores seleccionados. Obteniendo historiales SoloQ...`);
-  const matchIdSet = new Set();
+  const discoveredIds = new Set();
 
   for (const puuid of puuids) {
-    if (matchIdSet.size >= MAX_TOTAL_MATCHES * 1.4) break;
+    if (discoveredIds.size >= MAX_TOTAL_MATCHES * 1.4) break;
     try {
       const ids = await limiter.fetchJson(
         `${regionalBase}/lol/match/v5/matches/by-puuid/${encodeURIComponent(
@@ -366,15 +495,19 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
         )}/ids?queue=420&type=ranked&start=0&count=${MATCHES_PER_PLAYER}`
       );
       if (Array.isArray(ids)) {
-        for (const id of ids) matchIdSet.add(id);
+        for (const id of ids) {
+          if (!cacheMap.has(id)) {
+            discoveredIds.add(id);
+          }
+        }
       }
     } catch (err) {
       console.warn(`[RiotAPI] Error obteniendo partidas para PUUID:`, err.message);
     }
   }
 
-  // Ordenar por ID numérico descendente para descargar siempre las partidas más recientes primero
-  const matchIds = [...matchIdSet]
+  // Ordenar por ID numérico descendente para descargar únicamente las partidas nuevas más recientes primero
+  const newMatchIds = [...discoveredIds]
     .sort((a, b) => {
       const na = Number.parseInt(String(a).split('_').pop() || '0', 10);
       const nb = Number.parseInt(String(b).split('_').pop() || '0', 10);
@@ -383,23 +516,21 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
     .slice(0, MAX_TOTAL_MATCHES);
 
   console.log(
-    `[RiotAPI] Descargando ${matchIds.length} partidas únicas (parche ${currentPatchPrefix}${
-      previousPatchPrefix ? `, respaldo ${previousPatchPrefix}` : ''
-    })...`
+    `[RiotAPI] ${cacheMap.size} partidas ya guardadas en caché (se omiten). Descargando ${newMatchIds.length} partidas nuevas...`
   );
 
-  const currentMatches = [];
-  const previousMatches = [];
+  let newCurrentAdded = 0;
+  let newPreviousAdded = 0;
 
-  for (let i = 0; i < matchIds.length; i++) {
-    if (currentMatches.length >= MIN_CURRENT_PATCH_MATCHES) {
+  for (let i = 0; i < newMatchIds.length; i++) {
+    if (existingCurrentCount + newCurrentAdded >= MAX_TOTAL_MATCHES) {
       console.log(
-        `[RiotAPI] Alcanzadas ${MIN_CURRENT_PATCH_MATCHES} partidas del parche actual (${currentPatchPrefix}). Deteniendo descargas.`
+        `[RiotAPI] Alcanzado tope de ${MAX_TOTAL_MATCHES} partidas del parche actual (${currentPatchPrefix}).`
       );
       break;
     }
 
-    const matchId = matchIds[i];
+    const matchId = newMatchIds[i];
     try {
       const match = await limiter.fetchJson(`${regionalBase}/lol/match/v5/matches/${matchId}`);
       const info = match?.info;
@@ -415,9 +546,11 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
         .join('.');
 
       if (gamePatchPrefix === currentPatchPrefix) {
-        currentMatches.push(match);
+        cacheMap.set(matchId, extractCompactMatch(match, currentPatchPrefix));
+        newCurrentAdded += 1;
       } else if (previousPatchPrefix && gamePatchPrefix === previousPatchPrefix) {
-        previousMatches.push(match);
+        cacheMap.set(matchId, extractCompactMatch(match, previousPatchPrefix));
+        newPreviousAdded += 1;
       }
     } catch (err) {
       console.warn(`[RiotAPI] Error en partida ${matchId}:`, err.message);
@@ -425,10 +558,16 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
 
     if ((i + 1) % 25 === 0) {
       console.log(
-        `[RiotAPI] Progreso descargas: ${i + 1}/${matchIds.length} (actual: ${currentMatches.length}, anterior: ${previousMatches.length})`
+        `[RiotAPI] Progreso nuevas: ${i + 1}/${newMatchIds.length} (+${newCurrentAdded} actual, +${newPreviousAdded} anterior)`
       );
     }
   }
+
+  const { currentMatches, previousMatches } = await saveMatchCache(
+    cacheMap,
+    currentPatchPrefix,
+    previousPatchPrefix
+  );
 
   if (currentMatches.length >= MIN_CURRENT_PATCH_MATCHES) {
     return {
@@ -482,7 +621,7 @@ function aggregateMatches(matches, ddragon) {
   let totalMatchesAnalyzed = 0;
 
   for (const match of matches) {
-    const participants = match.info.participants;
+    const participants = match.participants || [];
     totalMatchesAnalyzed += 1;
 
     const teams = new Map();
@@ -519,35 +658,12 @@ function aggregateMatches(matches, ddragon) {
       if (win) bucket.wins += 1;
 
       // Runas
-      const styles = p.perks?.styles || [];
-      const primary = styles[0];
-      const secondary = styles[1];
-      const statPerks = p.perks?.statPerks;
-      if (
-        primary?.style &&
-        Array.isArray(primary.selections) &&
-        primary.selections.length >= 4 &&
-        secondary?.style &&
-        Array.isArray(secondary.selections) &&
-        secondary.selections.length >= 2 &&
-        statPerks
-      ) {
-        const primaryPerks = primary.selections.slice(0, 4).map((s) => s.perk);
-        const subPerks = secondary.selections.slice(0, 2).map((s) => s.perk);
-        const statShards = [statPerks.offense, statPerks.flex, statPerks.defense].filter(Boolean);
-        if (statShards.length === 3) {
-          const runeSig = JSON.stringify({
-            primaryStyle: primary.style,
-            primaryPerks,
-            subStyle: secondary.style,
-            subPerks,
-            statShards,
-          });
-          const cur = bucket.runePages.get(runeSig) || { matches: 0, wins: 0 };
-          cur.matches += 1;
-          if (win) cur.wins += 1;
-          bucket.runePages.set(runeSig, cur);
-        }
+      if (p.runes) {
+        const runeSig = JSON.stringify(p.runes);
+        const cur = bucket.runePages.get(runeSig) || { matches: 0, wins: 0 };
+        cur.matches += 1;
+        if (win) cur.wins += 1;
+        bucket.runePages.set(runeSig, cur);
       }
 
       // Hechizos de invocador
@@ -560,10 +676,9 @@ function aggregateMatches(matches, ddragon) {
         bucket.spells.set(spellKey, cur);
       }
 
-      // Objetos (item0..item5, excluyendo item6/trinket y 0)
+      // Objetos (items 0..5 ya filtrados en extractCompactMatch)
       const seenItemsInMatch = new Set();
-      for (const slot of ['item0', 'item1', 'item2', 'item3', 'item4', 'item5']) {
-        const itemId = p[slot];
+      for (const itemId of p.items || []) {
         if (!itemId || itemId <= 0 || seenItemsInMatch.has(itemId)) continue;
         seenItemsInMatch.add(itemId);
 
@@ -856,6 +971,10 @@ async function main() {
   const { builds, championDetails } = aggregateMatches(validMatches, ddragon);
   builds.dataPatch = dataPatch;
   builds.usedPreviousPatch = usedPreviousPatch;
+
+  // Limpiar archivos antiguos de detalle de campeones antes de exportar los nuevos
+  await fs.rm(CHAMPIONS_DETAIL_DIR, { recursive: true, force: true });
+  await fs.mkdir(CHAMPIONS_DETAIL_DIR, { recursive: true });
 
   await fs.writeFile(path.join(DATA_DIR, 'builds.json'), JSON.stringify(builds));
   await Promise.all(

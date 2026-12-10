@@ -6,7 +6,7 @@ on:
       - main
   workflow_dispatch:
   schedule:
-    - cron: '0 6,18 * * *'
+    - cron: '0 6 * * *'
 
 permissions:
   contents: read
@@ -20,6 +20,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout del repositorio
         uses: actions/checkout@v4
@@ -32,12 +33,28 @@ jobs:
       - name: Instalar dependencias
         run: npm install --no-audit --no-fund
 
+      - name: Restaurar caché incremental de partidas
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/match-cache.json
+          key: riot-matches-v1-${{ github.run_id }}
+          restore-keys: |
+            riot-matches-v1-
+
       - name: Recolectar datos reales (Data Dragon es_ES + Riot API)
         env:
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
           PLATFORM_REGION: ${{ vars.PLATFORM_REGION || 'euw1' }}
           REGIONAL_ROUTING: ${{ vars.REGIONAL_ROUTING || 'europe' }}
         run: node scripts/fetch-data.mjs
+
+      - name: Guardar caché incremental de partidas
+        if: always() && hashFiles('.cache/match-cache.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/match-cache.json
+          key: riot-matches-v1-${{ github.run_id }}
 
       - name: Compilar aplicación SPA + PWA
         env:
