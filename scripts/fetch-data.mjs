@@ -1,0 +1,799 @@
+#!/usr/bin/env node
+/**
+ * Recolector de datos reales de League of Legends (Data Dragon es_ES + Riot API Match-v5)
+ * Genera archivos estáticos en public/data/ sin exponer nunca RIOT_API_KEY en el cliente.
+ */
+
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DATA_DIR = path.join(ROOT_DIR, 'public', 'data');
+const DDRAGON_DIR = path.join(DATA_DIR, 'ddragon');
+const CHAMPIONS_DETAIL_DIR = path.join(DATA_DIR, 'champions');
+
+const RIOT_API_KEY = process.env.RIOT_API_KEY?.trim() || '';
+const PLATFORM_REGION = (process.env.PLATFORM_REGION || 'euw1').trim().toLowerCase();
+const REGIONAL_ROUTING = (process.env.REGIONAL_ROUTING || 'europe').trim().toLowerCase();
+const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '35', 10);
+const MATCHES_PER_PLAYER = Number.parseInt(process.env.MATCHES_PER_PLAYER || '20', 10);
+const MAX_TOTAL_MATCHES = Number.parseInt(process.env.MAX_TOTAL_MATCHES || '350', 10);
+
+const VALID_ROLES = ['TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'];
+const MIN_GAME_DURATION_SECONDS = 300;
+
+/**
+ * Limpia etiquetas HTML internas de Riot Data Dragon (<stats>, <passive>, <rules>, etc.)
+ */
+function stripRiotHtml(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(li|p|div|tr)>/gi, '\n')
+    .replace(/<li>/gi, '• ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Cola con control estricto de Rate Limits de Riot API:
+ * - 20 peticiones / 1 segundo (margen seguro: 18 / 1050ms)
+ * - 100 peticiones / 2 minutos (margen seguro: 95 / 121000ms)
+ * - Manejo automático de HTTP 429 leyendo Retry-After
+ */
+class RiotRateLimiter {
+  constructor() {
+    this.shortWindow = [];
+    this.longWindow = [];
+    this.blockedUntil = 0;
+  }
+
+  async waitForSlot() {
+    while (true) {
+      const now = Date.now();
+      if (now < this.blockedUntil) {
+        await sleep(this.blockedUntil - now + 50);
+        continue;
+      }
+
+      this.shortWindow = this.shortWindow.filter((t) => now - t < 1050);
+      this.longWindow = this.longWindow.filter((t) => now - t < 121_000);
+
+      if (this.shortWindow.length >= 18) {
+        const waitMs = 1050 - (now - this.shortWindow[0]) + 40;
+        await sleep(Math.max(waitMs, 60));
+        continue;
+      }
+
+      if (this.longWindow.length >= 95) {
+        const waitMs = 121_000 - (now - this.longWindow[0]) + 100;
+        console.log(`[RateLimit] Esperando ${Math.ceil(waitMs / 1000)}s para respetar 100 req/2m...`);
+        await sleep(Math.max(waitMs, 250));
+        continue;
+      }
+
+      const stamp = Date.now();
+      this.shortWindow.push(stamp);
+      this.longWindow.push(stamp);
+      return;
+    }
+  }
+
+  async fetchJson(url, attempt = 1) {
+    await this.waitForSlot();
+    const res = await fetch(url, {
+      headers: {
+        'X-Riot-Token': RIOT_API_KEY,
+        Accept: 'application/json',
+      },
+    });
+
+    if (res.status === 429) {
+      const retryAfterHeader = res.headers.get('Retry-After');
+      const retrySeconds = Number.parseInt(retryAfterHeader || '10', 10);
+      const pauseMs = (Number.isFinite(retrySeconds) ? retrySeconds : 10) * 1000 + 500;
+      console.warn(`[429] Límite alcanzado. Pausando ${Math.ceil(pauseMs / 1000)}s (intento ${attempt})...`);
+      this.blockedUntil = Math.max(this.blockedUntil, Date.now() + pauseMs);
+      await sleep(pauseMs);
+      return this.fetchJson(url, attempt + 1);
+    }
+
+    if (res.status >= 500 && attempt < 4) {
+      const backoff = attempt * 1500;
+      await sleep(backoff);
+      return this.fetchJson(url, attempt + 1);
+    }
+
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status} en ${url}: ${body.slice(0, 200)}`);
+    }
+
+    return res.json();
+  }
+}
+
+async function fetchJsonPublic(url) {
+  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+  if (!res.ok) {
+    throw new Error(`Error al descargar ${url}: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+async function ensureDirs() {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.mkdir(DDRAGON_DIR, { recursive: true });
+  await fs.mkdir(CHAMPIONS_DETAIL_DIR, { recursive: true });
+}
+
+async function fetchAndCacheDataDragon() {
+  console.log('[DataDragon] Obteniendo última versión...');
+  const versions = await fetchJsonPublic('https://ddragon.leagueoflegends.com/api/versions.json');
+  const version = versions[0];
+  console.log(`[DataDragon] Versión actual: ${version}`);
+
+  const base = `https://ddragon.leagueoflegends.com/cdn/${version}/data/es_ES`;
+  const [championRaw, itemRaw, runesRaw, summonerRaw] = await Promise.all([
+    fetchJsonPublic(`${base}/champion.json`),
+    fetchJsonPublic(`${base}/item.json`),
+    fetchJsonPublic(`${base}/runesReforged.json`),
+    fetchJsonPublic(`${base}/summoner.json`),
+  ]);
+
+  const champions = {};
+  for (const [id, c] of Object.entries(championRaw.data || {})) {
+    champions[id] = {
+      id: c.id,
+      key: String(c.key),
+      name: c.name,
+      title: c.title,
+      blurb: stripRiotHtml(c.blurb),
+      tags: Array.isArray(c.tags) ? c.tags : [],
+      partype: c.partype || '',
+      info: c.info || { attack: 0, defense: 0, magic: 0, difficulty: 0 },
+      image: c.image?.full || `${c.id}.png`,
+    };
+  }
+
+  const items = {};
+  for (const [itemId, item] of Object.entries(itemRaw.data || {})) {
+    items[itemId] = {
+      id: Number.parseInt(itemId, 10),
+      name: item.name,
+      plaintext: stripRiotHtml(item.plaintext || ''),
+      description: stripRiotHtml(item.description || ''),
+      gold: {
+        base: item.gold?.base ?? 0,
+        total: item.gold?.total ?? 0,
+        sell: item.gold?.sell ?? 0,
+        purchasable: Boolean(item.gold?.purchasable),
+      },
+      tags: Array.isArray(item.tags) ? item.tags : [],
+      into: Array.isArray(item.into) ? item.into : [],
+      from: Array.isArray(item.from) ? item.from : [],
+      maps: item.maps || {},
+      image: item.image?.full || `${itemId}.png`,
+    };
+  }
+
+  const runes = (Array.isArray(runesRaw) ? runesRaw : []).map((tree) => ({
+    id: tree.id,
+    key: tree.key,
+    name: tree.name,
+    icon: tree.icon,
+    slots: (tree.slots || []).map((slot) => ({
+      runes: (slot.runes || []).map((r) => ({
+        id: r.id,
+        key: r.key,
+        name: r.name,
+        icon: r.icon,
+        shortDesc: stripRiotHtml(r.shortDesc || ''),
+        longDesc: stripRiotHtml(r.longDesc || ''),
+      })),
+    })),
+  }));
+
+  const summoners = {};
+  for (const s of Object.values(summonerRaw.data || {})) {
+    const numericId = Number.parseInt(String(s.key), 10);
+    if (!Number.isFinite(numericId)) continue;
+    summoners[String(numericId)] = {
+      id: numericId,
+      key: s.id,
+      name: s.name,
+      description: stripRiotHtml(s.description || ''),
+      cooldownBurn: s.cooldownBurn || '',
+      modes: Array.isArray(s.modes) ? s.modes : [],
+      image: s.image?.full || `${s.id}.png`,
+    };
+  }
+
+  const meta = {
+    version,
+    locale: 'es_ES',
+    fetchedAt: new Date().toISOString(),
+  };
+
+  await Promise.all([
+    fs.writeFile(path.join(DDRAGON_DIR, 'meta.json'), JSON.stringify(meta, null, 2)),
+    fs.writeFile(path.join(DDRAGON_DIR, 'champions.json'), JSON.stringify(champions)),
+    fs.writeFile(path.join(DDRAGON_DIR, 'items.json'), JSON.stringify(items)),
+    fs.writeFile(path.join(DDRAGON_DIR, 'runes.json'), JSON.stringify(runes)),
+    fs.writeFile(path.join(DDRAGON_DIR, 'summoners.json'), JSON.stringify(summoners)),
+  ]);
+
+  console.log(
+    `[DataDragon] Cacheado: ${Object.keys(champions).length} campeones, ${Object.keys(items).length} objetos, ${runes.length} árboles de runas, ${Object.keys(summoners).length} hechizos.`
+  );
+
+  return { version, champions, items, runes, summoners };
+}
+
+function isBootsItem(item) {
+  return Boolean(item && Array.isArray(item.tags) && item.tags.includes('Boots'));
+}
+
+function isCompleteItem(item) {
+  if (!item || !item.gold?.purchasable) return false;
+  if (isBootsItem(item)) return false;
+  const tags = item.tags || [];
+  if (tags.includes('Consumable') || tags.includes('Trinket')) return false;
+  if (tags.includes('GoldPer') && item.gold.total < 1000) return false;
+  const isFinal = !item.into || item.into.length === 0;
+  return item.gold.total >= 2000 || (isFinal && item.gold.total >= 1200);
+}
+
+function deriveArchetype(championIds, ddragonChampions) {
+  const tagCounts = new Map();
+  for (const cid of championIds) {
+    const champ = ddragonChampions[cid];
+    if (!champ) continue;
+    for (const tag of champ.tags || []) {
+      tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+    }
+  }
+  const sorted = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]);
+  if (sorted.length === 0) return 'Equilibrada';
+
+  const topTag = sorted[0][0];
+  const secondTag = sorted[1]?.[0];
+
+  if (topTag === 'Tank' || (topTag === 'Fighter' && secondTag === 'Tank')) {
+    return 'Iniciación y Luchadores';
+  }
+  if (topTag === 'Mage' && secondTag === 'Marksman') {
+    return 'Asedio y Daño Mixto';
+  }
+  if (topTag === 'Assassin') {
+    return 'Pick y Movilidad';
+  }
+  if (topTag === 'Support' || secondTag === 'Support') {
+    return 'Protección y Utilidad';
+  }
+  if (topTag === 'Marksman') {
+    return 'Escalado de Tirador';
+  }
+  if (topTag === 'Mage') {
+    return 'Control de Área';
+  }
+  if (topTag === 'Fighter') {
+    return 'Escaramuza y Duelo';
+  }
+  return 'Composición Estándar';
+}
+
+function scoreOption(wins, matches) {
+  // Equilibrio real entre frecuencia y tasa de victoria (Wilson lower-bound light)
+  if (matches === 0) return -1;
+  const wr = wins / matches;
+  return matches * (0.45 + wr * 0.85);
+}
+
+async function collectRiotMatches(limiter, targetPatchPrefix) {
+  const platformBase = `https://${PLATFORM_REGION}.api.riotgames.com`;
+  const regionalBase = `https://${REGIONAL_ROUTING}.api.riotgames.com`;
+
+  console.log(`[RiotAPI] Obteniendo liga Challenger en ${PLATFORM_REGION}...`);
+  const challenger = await limiter.fetchJson(
+    `${platformBase}/lol/league/v4/challengerleagues/by-queue/RANKED_SOLO_5x5`
+  );
+
+  let entries = Array.isArray(challenger.entries) ? [...challenger.entries] : [];
+  entries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+
+  if (entries.length < MAX_PLAYERS) {
+    try {
+      console.log(`[RiotAPI] Complementando con Grandmaster en ${PLATFORM_REGION}...`);
+      const gm = await limiter.fetchJson(
+        `${platformBase}/lol/league/v4/grandmasterleagues/by-queue/RANKED_SOLO_5x5`
+      );
+      const gmEntries = Array.isArray(gm.entries) ? [...gm.entries] : [];
+      gmEntries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+      entries = entries.concat(gmEntries);
+    } catch (err) {
+      console.warn('[RiotAPI] No se pudo obtener Grandmaster:', err.message);
+    }
+  }
+
+  const selectedEntries = entries.slice(0, MAX_PLAYERS);
+  const puuids = [];
+
+  for (const entry of selectedEntries) {
+    if (entry.puuid) {
+      puuids.push(entry.puuid);
+    } else if (entry.summonerId) {
+      try {
+        const sum = await limiter.fetchJson(`${platformBase}/lol/summoner/v4/summoners/${entry.summonerId}`);
+        if (sum?.puuid) puuids.push(sum.puuid);
+      } catch (err) {
+        console.warn('[RiotAPI] Error resolviendo PUUID:', err.message);
+      }
+    }
+  }
+
+  console.log(`[RiotAPI] ${puuids.length} jugadores seleccionados. Obteniendo historiales SoloQ...`);
+  const matchIdSet = new Set();
+
+  for (const puuid of puuids) {
+    if (matchIdSet.size >= MAX_TOTAL_MATCHES * 1.4) break;
+    try {
+      const ids = await limiter.fetchJson(
+        `${regionalBase}/lol/match/v5/matches/by-puuid/${encodeURIComponent(
+          puuid
+        )}/ids?queue=420&type=ranked&start=0&count=${MATCHES_PER_PLAYER}`
+      );
+      if (Array.isArray(ids)) {
+        for (const id of ids) matchIdSet.add(id);
+      }
+    } catch (err) {
+      console.warn(`[RiotAPI] Error obteniendo partidas para PUUID:`, err.message);
+    }
+  }
+
+  const matchIds = [...matchIdSet].slice(0, MAX_TOTAL_MATCHES);
+  console.log(`[RiotAPI] Descargando ${matchIds.length} partidas únicas (parche ${targetPatchPrefix})...`);
+
+  const validMatches = [];
+  for (let i = 0; i < matchIds.length; i++) {
+    const matchId = matchIds[i];
+    try {
+      const match = await limiter.fetchJson(`${regionalBase}/lol/match/v5/matches/${matchId}`);
+      const info = match?.info;
+      if (!info) continue;
+      if ((info.gameDuration || 0) < MIN_GAME_DURATION_SECONDS) continue;
+
+      const gamePatchPrefix = String(info.gameVersion || '')
+        .split('.')
+        .slice(0, 2)
+        .join('.');
+      if (gamePatchPrefix !== targetPatchPrefix) continue;
+
+      const participants = Array.isArray(info.participants) ? info.participants : [];
+      if (participants.length !== 10) continue;
+
+      validMatches.push(match);
+    } catch (err) {
+      console.warn(`[RiotAPI] Error en partida ${matchId}:`, err.message);
+    }
+
+    if ((i + 1) % 25 === 0) {
+      console.log(`[RiotAPI] Progreso descargas: ${i + 1}/${matchIds.length} (válidas: ${validMatches.length})`);
+    }
+  }
+
+  return validMatches;
+}
+
+function aggregateMatches(matches, ddragon) {
+  const champByKey = new Map();
+  for (const c of Object.values(ddragon.champions)) {
+    champByKey.set(String(c.key), c);
+  }
+
+  // Estructuras de agregación
+  const roleStats = new Map(); // `${champId}::${role}` -> bucket
+  const compStats = new Map(); // `TYPE::c1,c2...` -> bucket
+  const champSynergies = new Map(); // champId -> Map(partnerId::partnerRole -> { matches, wins })
+
+  let totalMatchesAnalyzed = 0;
+
+  for (const match of matches) {
+    const participants = match.info.participants;
+    totalMatchesAnalyzed += 1;
+
+    const teams = new Map();
+
+    for (const p of participants) {
+      const role = p.teamPosition;
+      if (!VALID_ROLES.includes(role)) continue;
+
+      const champObj = champByKey.get(String(p.championId)) || ddragon.champions[p.championName];
+      if (!champObj) continue;
+
+      const champId = champObj.id;
+      const win = Boolean(p.win);
+
+      // Equipo para composiciones
+      if (!teams.has(p.teamId)) teams.set(p.teamId, []);
+      teams.get(p.teamId).push({ champId, role, win });
+
+      const key = `${champId}::${role}`;
+      if (!roleStats.has(key)) {
+        roleStats.set(key, {
+          champId,
+          role,
+          matches: 0,
+          wins: 0,
+          runePages: new Map(),
+          spells: new Map(),
+          boots: new Map(),
+          items: new Map(),
+        });
+      }
+      const bucket = roleStats.get(key);
+      bucket.matches += 1;
+      if (win) bucket.wins += 1;
+
+      // Runas
+      const styles = p.perks?.styles || [];
+      const primary = styles[0];
+      const secondary = styles[1];
+      const statPerks = p.perks?.statPerks;
+      if (
+        primary?.style &&
+        Array.isArray(primary.selections) &&
+        primary.selections.length >= 4 &&
+        secondary?.style &&
+        Array.isArray(secondary.selections) &&
+        secondary.selections.length >= 2 &&
+        statPerks
+      ) {
+        const primaryPerks = primary.selections.slice(0, 4).map((s) => s.perk);
+        const subPerks = secondary.selections.slice(0, 2).map((s) => s.perk);
+        const statShards = [statPerks.offense, statPerks.flex, statPerks.defense].filter(Boolean);
+        if (statShards.length === 3) {
+          const runeSig = JSON.stringify({
+            primaryStyle: primary.style,
+            primaryPerks,
+            subStyle: secondary.style,
+            subPerks,
+            statShards,
+          });
+          const cur = bucket.runePages.get(runeSig) || { matches: 0, wins: 0 };
+          cur.matches += 1;
+          if (win) cur.wins += 1;
+          bucket.runePages.set(runeSig, cur);
+        }
+      }
+
+      // Hechizos de invocador
+      if (p.summoner1Id && p.summoner2Id) {
+        const pair = [p.summoner1Id, p.summoner2Id].sort((a, b) => a - b);
+        const spellKey = pair.join('-');
+        const cur = bucket.spells.get(spellKey) || { pair, matches: 0, wins: 0 };
+        cur.matches += 1;
+        if (win) cur.wins += 1;
+        bucket.spells.set(spellKey, cur);
+      }
+
+      // Objetos (item0..item5, excluyendo item6/trinket y 0)
+      const seenItemsInMatch = new Set();
+      for (const slot of ['item0', 'item1', 'item2', 'item3', 'item4', 'item5']) {
+        const itemId = p[slot];
+        if (!itemId || itemId <= 0 || seenItemsInMatch.has(itemId)) continue;
+        seenItemsInMatch.add(itemId);
+
+        const itemMeta = ddragon.items[String(itemId)];
+        if (!itemMeta) continue;
+
+        if (isBootsItem(itemMeta)) {
+          const cur = bucket.boots.get(itemId) || { id: itemId, matches: 0, wins: 0 };
+          cur.matches += 1;
+          if (win) cur.wins += 1;
+          bucket.boots.set(itemId, cur);
+        } else if (isCompleteItem(itemMeta)) {
+          const cur = bucket.items.get(itemId) || { id: itemId, matches: 0, wins: 0 };
+          cur.matches += 1;
+          if (win) cur.wins += 1;
+          bucket.items.set(itemId, cur);
+        }
+      }
+    }
+
+    // Sinergias reales de equipo y composiciones
+    for (const members of teams.values()) {
+      const byRole = new Map();
+      for (const m of members) {
+        byRole.set(m.role, m);
+      }
+      const teamWin = members[0]?.win ?? false;
+
+      // Sinergias individuales por campeón compañero
+      for (const a of members) {
+        if (!champSynergies.has(a.champId)) champSynergies.set(a.champId, new Map());
+        const mapA = champSynergies.get(a.champId);
+        for (const b of members) {
+          if (a.champId === b.champId) continue;
+          const synKey = `${b.champId}::${b.role}`;
+          const cur = mapA.get(synKey) || {
+            championId: b.champId,
+            role: b.role,
+            matches: 0,
+            wins: 0,
+          };
+          cur.matches += 1;
+          if (teamWin) cur.wins += 1;
+          mapA.set(synKey, cur);
+        }
+      }
+
+      // Dúos / Tríos / Quintetos reales
+      const comboDefs = [
+        { type: 'TOP_JUNGLE', label: 'Top + Jungla', roles: ['TOP', 'JUNGLE'] },
+        { type: 'MID_JUNGLE', label: 'Mid + Jungla', roles: ['JUNGLE', 'MIDDLE'] },
+        { type: 'BOT_SUPP', label: 'Bot + Support', roles: ['BOTTOM', 'UTILITY'] },
+        {
+          type: 'QUINTETO',
+          label: 'Quinteto Completo',
+          roles: ['TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'],
+        },
+      ];
+
+      for (const def of comboDefs) {
+        if (!def.roles.every((r) => byRole.has(r))) continue;
+        const picks = def.roles.map((r) => ({ role: r, championId: byRole.get(r).champId }));
+        const sig = `${def.type}::${picks.map((x) => `${x.role}:${x.championId}`).join('|')}`;
+        const cur = compStats.get(sig) || {
+          id: sig,
+          type: def.type,
+          label: def.label,
+          picks,
+          matches: 0,
+          wins: 0,
+        };
+        cur.matches += 1;
+        if (teamWin) cur.wins += 1;
+        compStats.set(sig, cur);
+      }
+    }
+  }
+
+  // Construir salida de campeones
+  const championsOut = {};
+  for (const c of Object.values(ddragon.champions)) {
+    championsOut[c.id] = {
+      id: c.id,
+      key: c.key,
+      name: c.name,
+      title: c.title,
+      tags: c.tags,
+      roles: {},
+    };
+  }
+
+  const championDetailPayloads = {};
+
+  for (const bucket of roleStats.values()) {
+    if (bucket.matches === 0) continue;
+    const champOut = championsOut[bucket.champId];
+    if (!champOut) continue;
+
+    // Runas ordenadas
+    const sortedRunes = [...bucket.runePages.entries()]
+      .map(([sig, s]) => ({
+        ...JSON.parse(sig),
+        matches: s.matches,
+        wins: s.wins,
+        winrate: Number(((s.wins / s.matches) * 100).toFixed(1)),
+        score: scoreOption(s.wins, s.matches),
+      }))
+      .sort((a, b) => b.score - a.score);
+
+    const bestRunes = sortedRunes[0] || null;
+
+    // Hechizos ordenados
+    const sortedSpells = [...bucket.spells.values()].sort(
+      (a, b) => scoreOption(b.wins, b.matches) - scoreOption(a.wins, a.matches)
+    );
+    const bestSpells = sortedSpells[0]?.pair || [];
+
+    // Botas ordenadas
+    const sortedBoots = [...bucket.boots.values()]
+      .sort((a, b) => scoreOption(b.wins, b.matches) - scoreOption(a.wins, a.matches))
+      .slice(0, 2)
+      .map((x) => x.id);
+
+    // Objetos completos ordenados
+    const sortedItems = [...bucket.items.values()].sort(
+      (a, b) => scoreOption(b.wins, b.matches) - scoreOption(a.wins, a.matches)
+    );
+    const core = sortedItems.slice(0, 3).map((x) => x.id);
+    const situational = sortedItems
+      .slice(3, 6)
+      .map((x) => x.id)
+      .filter((id) => !core.includes(id));
+
+    champOut.roles[bucket.role] = {
+      matches: bucket.matches,
+      wins: bucket.wins,
+      winrate: Number(((bucket.wins / bucket.matches) * 100).toFixed(1)),
+      pickrate:
+        totalMatchesAnalyzed > 0
+          ? Number(((bucket.matches / totalMatchesAnalyzed) * 100).toFixed(1))
+          : 0,
+      summonerSpells: bestSpells,
+      runes: bestRunes
+        ? {
+            primaryStyle: bestRunes.primaryStyle,
+            primaryPerks: bestRunes.primaryPerks,
+            subStyle: bestRunes.subStyle,
+            subPerks: bestRunes.subPerks,
+            statShards: bestRunes.statShards,
+          }
+        : null,
+      items: {
+        boots: sortedBoots,
+        core,
+        situational,
+      },
+    };
+
+    if (!championDetailPayloads[bucket.champId]) {
+      championDetailPayloads[bucket.champId] = {
+        id: bucket.champId,
+        roles: {},
+        synergies: [],
+      };
+    }
+
+    championDetailPayloads[bucket.champId].roles[bucket.role] = {
+      matches: bucket.matches,
+      wins: bucket.wins,
+      winrate: Number(((bucket.wins / bucket.matches) * 100).toFixed(1)),
+      alternativeRunes: sortedRunes.slice(0, 3).map((r) => ({
+        primaryStyle: r.primaryStyle,
+        primaryPerks: r.primaryPerks,
+        subStyle: r.subStyle,
+        subPerks: r.subPerks,
+        statShards: r.statShards,
+        matches: r.matches,
+        winrate: r.winrate,
+      })),
+      itemStats: sortedItems.slice(0, 10).map((it) => ({
+        id: it.id,
+        matches: it.matches,
+        wins: it.wins,
+        winrate: Number(((it.wins / it.matches) * 100).toFixed(1)),
+      })),
+    };
+  }
+
+  for (const [champId, synMap] of champSynergies.entries()) {
+    if (!championDetailPayloads[champId]) continue;
+    championDetailPayloads[champId].synergies = [...synMap.values()]
+      .filter((s) => s.matches >= 2)
+      .map((s) => ({
+        ...s,
+        winrate: Number(((s.wins / s.matches) * 100).toFixed(1)),
+      }))
+      .sort((a, b) => scoreOption(b.wins, b.matches) - scoreOption(a.wins, a.matches))
+      .slice(0, 12);
+  }
+
+  // Composiciones globales reales
+  const compositions = [...compStats.values()]
+    .filter((c) => (c.type === 'QUINTETO' ? c.matches >= 1 : c.matches >= 2))
+    .map((c) => ({
+      id: c.id,
+      type: c.type,
+      label: c.label,
+      picks: c.picks,
+      matches: c.matches,
+      wins: c.wins,
+      winrate: Number(((c.wins / c.matches) * 100).toFixed(1)),
+      archetype: deriveArchetype(
+        c.picks.map((p) => p.championId),
+        ddragon.champions
+      ),
+    }))
+    .sort((a, b) => scoreOption(b.wins, b.matches) - scoreOption(a.wins, a.matches))
+    .slice(0, 60);
+
+  return {
+    builds: {
+      patch: ddragon.version,
+      updatedAt: new Date().toISOString(),
+      region: PLATFORM_REGION.toUpperCase(),
+      totalMatchesAnalyzed,
+      champions: championsOut,
+      compositions,
+    },
+    championDetails: championDetailPayloads,
+  };
+}
+
+async function main() {
+  await ensureDirs();
+  const ddragon = await fetchAndCacheDataDragon();
+  const patchPrefix = ddragon.version.split('.').slice(0, 2).join('.');
+
+  if (!RIOT_API_KEY) {
+    console.warn(
+      '[Aviso] RIOT_API_KEY no definida. Se actualizaron únicamente los catálogos oficiales de Data Dragon (es_ES) sin inventar estadísticas.'
+    );
+    const buildsPath = path.join(DATA_DIR, 'builds.json');
+    let existing = null;
+    try {
+      const raw = await fs.readFile(buildsPath, 'utf8');
+      existing = JSON.parse(raw);
+    } catch {
+      existing = null;
+    }
+
+    if (existing && existing.totalMatchesAnalyzed > 0) {
+      console.log('[Info] Conservando builds.json real previo.');
+      return;
+    }
+
+    const emptyRealChampions = {};
+    for (const c of Object.values(ddragon.champions)) {
+      emptyRealChampions[c.id] = {
+        id: c.id,
+        key: c.key,
+        name: c.name,
+        title: c.title,
+        tags: c.tags,
+        roles: {},
+      };
+    }
+
+    const baseline = {
+      patch: ddragon.version,
+      updatedAt: new Date().toISOString(),
+      region: PLATFORM_REGION.toUpperCase(),
+      totalMatchesAnalyzed: 0,
+      champions: emptyRealChampions,
+      compositions: [],
+    };
+    await fs.writeFile(buildsPath, JSON.stringify(baseline));
+    console.log('[OK] Generado builds.json limpio con catálogo real de Data Dragon (0 partidas procesadas).');
+    return;
+  }
+
+  const limiter = new RiotRateLimiter();
+  const validMatches = await collectRiotMatches(limiter, patchPrefix);
+  console.log(`[Agregador] Procesando ${validMatches.length} partidas válidas del parche ${patchPrefix}...`);
+
+  const { builds, championDetails } = aggregateMatches(validMatches, ddragon);
+
+  await fs.writeFile(path.join(DATA_DIR, 'builds.json'), JSON.stringify(builds));
+  await Promise.all(
+    Object.entries(championDetails).map(([id, payload]) =>
+      fs.writeFile(path.join(CHAMPIONS_DETAIL_DIR, `${id}.json`), JSON.stringify(payload))
+    )
+  );
+
+  console.log(
+    `[OK] Exportado builds.json (${builds.totalMatchesAnalyzed} partidas, ${builds.compositions.length} composiciones reales).`
+  );
+}
+
+main().catch((err) => {
+  console.error('[Fatal]', err);
+  process.exit(1);
+});

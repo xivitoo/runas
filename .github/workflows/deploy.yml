@@ -1,0 +1,62 @@
+name: Actualizar datos reales y desplegar Runas by XivIoT
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependencias
+        run: npm ci || npm install
+
+      - name: Recolectar datos reales (Data Dragon es_ES + Riot API)
+        env:
+          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
+          PLATFORM_REGION: ${{ vars.PLATFORM_REGION || 'euw1' }}
+          REGIONAL_ROUTING: ${{ vars.REGIONAL_ROUTING || 'europe' }}
+        run: node scripts/fetch-data.mjs
+
+      - name: Compilar aplicación SPA + PWA
+        env:
+          VITE_BASE_PATH: /runas/
+        run: npm run build
+
+      - name: Subir artefacto a GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Desplegar en GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

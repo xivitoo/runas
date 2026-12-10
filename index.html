@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Runas by XivIoT — Runas y Builds de LoL Reales</title>
+    <meta
+      name="description"
+      content="Consulta runas, builds, hechizos y composiciones competitivas de League of Legends basadas exclusivamente en datos reales de alto elo en español."
+    />
+    <meta
+      name="keywords"
+      content="League of Legends, runas LoL, builds LoL, composiciones LoL, Challenger SoloQ, sinergias LoL, Runas by XivIoT, XivIoT"
+    />
+    <meta name="application-name" content="Runas by XivIoT" />
+    <meta name="author" content="XivIoT" />
+    <meta name="creator" content="XivIoT" />
+    <meta name="publisher" content="XivIoT" />
+    <meta
+      name="robots"
+      content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
+    />
+    <meta
+      name="googlebot"
+      content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
+    />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+
+    <link rel="canonical" href="https://xiviot.com/Runas/" />
+    <link rel="alternate" hreflang="es" href="https://xiviot.com/Runas/" />
+    <link rel="alternate" hreflang="x-default" href="https://xiviot.com/Runas/" />
+
+    <!-- OpenGraph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="es_ES" />
+    <meta property="og:site_name" content="Runas by XivIoT" />
+    <meta property="og:title" content="Runas by XivIoT — Runas y Builds de LoL Reales" />
+    <meta
+      property="og:description"
+      content="Consulta runas, builds, hechizos y composiciones competitivas de League of Legends basadas exclusivamente en datos reales de alto elo en español."
+    />
+    <meta property="og:url" content="https://xiviot.com/Runas/" />
+    <meta property="og:image" content="https://xiviot.com/Runas/og-image.png" />
+    <meta property="og:image:secure_url" content="https://xiviot.com/Runas/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Logotipo monocromo de Runas by XivIoT" />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Runas by XivIoT — Runas y Builds de LoL Reales" />
+    <meta
+      name="twitter:description"
+      content="Consulta runas, builds, hechizos y composiciones competitivas de League of Legends basadas exclusivamente en datos reales de alto elo en español."
+    />
+    <meta name="twitter:url" content="https://xiviot.com/Runas/" />
+    <meta name="twitter:image" content="https://xiviot.com/Runas/og-image.png" />
+
+    <!-- PWA & iOS Safari -->
+    <meta name="theme-color" content="#0f0f0f" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Runas XivIoT" />
+    <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png" />
+    <link rel="icon" href="favicon.ico" />
+
+    <!-- Typography -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Anti-flicker theme initialization -->
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('xiviot_runas_theme');
+          var prefersDark =
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = stored ? stored === 'dark' : prefersDark;
+          var root = document.documentElement;
+          if (isDark) {
+            root.classList.add('dark');
+          } else {
+            root.classList.remove('dark');
+          }
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', isDark ? '#0f0f0f' : '#f5f5f5');
+          }
+        } catch (e) {}
+      })();
+    </script>
+
+    <!-- Schema.org JSON-LD (@graph) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://xiviot.com/#organization",
+            "name": "XivIoT",
+            "url": "https://xiviot.com/",
+            "logo": {
+              "@type": "ImageObject",
+              "url": "https://xiviot.com/Runas/pwa-512x512.png"
+            }
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://xiviot.com/Runas/#website",
+            "name": "Runas by XivIoT",
+            "url": "https://xiviot.com/Runas/",
+            "inLanguage": "es-ES",
+            "isPartOf": {
+              "@type": "WebSite",
+              "url": "https://xiviot.com/",
+              "name": "XivIoT Suite"
+            },
+            "publisher": {
+              "@id": "https://xiviot.com/#organization"
+            }
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://xiviot.com/Runas/#webapp",
+            "name": "Runas by XivIoT",
+            "url": "https://xiviot.com/Runas/",
+            "applicationCategory": "SportsApplication",
+            "operatingSystem": "All",
+            "browserRequirements": "Requires JavaScript",
+            "inLanguage": "es-ES",
+            "isAccessibleForFree": true,
+            "description": "Aplicación web progresiva para consultar runas, builds, objetos y composiciones competitivas de League of Legends basadas en datos reales de alto elo.",
+            "publisher": {
+              "@id": "https://xiviot.com/#organization"
+            },
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "EUR"
+            }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://xiviot.com/Runas/#breadcrumb",
+            "itemListElement": [
+              {
+                "@type": "ListItem",
+                "position": 1,
+                "name": "XivIoT",
+                "item": "https://xiviot.com/"
+              },
+              {
+                "@type": "ListItem",
+                "position": 2,
+                "name": "Runas by XivIoT",
+                "item": "https://xiviot.com/Runas/"
+              }
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://xiviot.com/Runas/#faq",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "¿De dónde proceden los datos de runas y builds de Runas by XivIoT?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Todas las estadísticas, páginas de runas, objetos y composiciones proceden exclusivamente de partidas clasificatorias reales de alto elo (Challenger y Grandmaster) del parche vigente, combinadas con los catálogos oficiales en español de Data Dragon."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "¿Puedo usar Runas by XivIoT sin conexión a internet?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Sí. Es una aplicación web progresiva instalable en escritorio, Android e iOS con caché local y Service Worker para consultar los datos descargados incluso sin conexión."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body class="bg-neutral-100 text-neutral-950 dark:bg-[#0f0f0f] dark:text-neutral-50 antialiased">
+    <div id="root">
+      <noscript>
+        <header style="padding:16px 24px;border-bottom:1px solid #262626;display:flex;justify-content:space-between;align-items:center;font-family:sans-serif;">
+          <strong>Runas by XivIoT</strong>
+          <a href="https://xiviot.com/" style="color:inherit;text-decoration:underline;">Volver a la Suite</a>
+        </header>
+        <main style="padding:24px;font-family:sans-serif;max-width:720px;margin:0 auto;">
+          <h1>Runas by XivIoT — Runas, builds y composiciones reales de League of Legends</h1>
+          <p>Activa JavaScript para explorar el árbol visual de runas, builds por rol y sinergias competitivas.</p>
+        </main>
+      </noscript>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

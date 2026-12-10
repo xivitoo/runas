@@ -1,0 +1,8 @@
+{
+  "name": "Runas by XivIoT",
+  "description": "Consulta runas, builds y composiciones competitivas de League of Legends basadas en datos reales de alto elo en español.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
