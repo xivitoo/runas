@@ -17,9 +17,9 @@ const CHAMPIONS_DETAIL_DIR = path.join(DATA_DIR, 'champions');
 const RIOT_API_KEY = process.env.RIOT_API_KEY?.trim() || '';
 const PLATFORM_REGION = (process.env.PLATFORM_REGION || 'euw1').trim().toLowerCase();
 const REGIONAL_ROUTING = (process.env.REGIONAL_ROUTING || 'europe').trim().toLowerCase();
-const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '35', 10);
+const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '65', 10);
 const MATCHES_PER_PLAYER = Number.parseInt(process.env.MATCHES_PER_PLAYER || '20', 10);
-const MAX_TOTAL_MATCHES = Number.parseInt(process.env.MAX_TOTAL_MATCHES || '350', 10);
+const MAX_TOTAL_MATCHES = Number.parseInt(process.env.MAX_TOTAL_MATCHES || '600', 10);
 
 const VALID_ROLES = ['TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'];
 const MIN_GAME_DURATION_SECONDS = 300;
@@ -305,7 +305,7 @@ function scoreOption(wins, matches) {
   return matches * (0.45 + wr * 0.85);
 }
 
-const MIN_CURRENT_PATCH_MATCHES = Number.parseInt(process.env.MIN_CURRENT_PATCH_MATCHES || '20', 10);
+const MIN_CURRENT_PATCH_MATCHES = Number.parseInt(process.env.MIN_CURRENT_PATCH_MATCHES || '500', 10);
 
 async function collectRiotMatches(limiter, currentVersion, previousVersion) {
   const currentPatchPrefix = currentVersion.split('.').slice(0, 2).join('.');
@@ -373,7 +373,15 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
     }
   }
 
-  const matchIds = [...matchIdSet].slice(0, MAX_TOTAL_MATCHES);
+  // Ordenar por ID numérico descendente para descargar siempre las partidas más recientes primero
+  const matchIds = [...matchIdSet]
+    .sort((a, b) => {
+      const na = Number.parseInt(String(a).split('_').pop() || '0', 10);
+      const nb = Number.parseInt(String(b).split('_').pop() || '0', 10);
+      return nb - na;
+    })
+    .slice(0, MAX_TOTAL_MATCHES);
+
   console.log(
     `[RiotAPI] Descargando ${matchIds.length} partidas únicas (parche ${currentPatchPrefix}${
       previousPatchPrefix ? `, respaldo ${previousPatchPrefix}` : ''
@@ -384,6 +392,13 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
   const previousMatches = [];
 
   for (let i = 0; i < matchIds.length; i++) {
+    if (currentMatches.length >= MIN_CURRENT_PATCH_MATCHES) {
+      console.log(
+        `[RiotAPI] Alcanzadas ${MIN_CURRENT_PATCH_MATCHES} partidas del parche actual (${currentPatchPrefix}). Deteniendo descargas.`
+      );
+      break;
+    }
+
     const matchId = matchIds[i];
     try {
       const match = await limiter.fetchJson(`${regionalBase}/lol/match/v5/matches/${matchId}`);
@@ -423,9 +438,21 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
     };
   }
 
+  if (currentMatches.length > 0 && previousMatches.length > 0) {
+    const combined = [...currentMatches, ...previousMatches];
+    console.log(
+      `[Combinación Parches] Parche actual (${currentPatchPrefix}) tiene ${currentMatches.length} partidas (< ${MIN_CURRENT_PATCH_MATCHES}). Combinando con ${previousMatches.length} partidas del parche anterior (${previousPatchPrefix}) -> ${combined.length} totales.`
+    );
+    return {
+      matches: combined,
+      dataPatch: `${previousVersion} + ${currentVersion}`,
+      usedPreviousPatch: true,
+    };
+  }
+
   if (previousMatches.length > 0) {
     console.log(
-      `[Fallback Parche] Parche actual (${currentPatchPrefix}) solo tiene ${currentMatches.length} partidas (< ${MIN_CURRENT_PATCH_MATCHES}). Usando ${previousMatches.length} partidas reales del parche anterior (${previousPatchPrefix}).`
+      `[Fallback Parche] Parche actual (${currentPatchPrefix}) tiene 0 partidas. Usando ${previousMatches.length} partidas del parche anterior (${previousPatchPrefix}).`
     );
     return {
       matches: previousMatches,
