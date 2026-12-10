@@ -19,9 +19,18 @@ const MATCH_CACHE_PATH = path.join(CACHE_DIR, 'match-cache.json');
 const RIOT_API_KEY = process.env.RIOT_API_KEY?.trim() || '';
 const PLATFORM_REGION = (process.env.PLATFORM_REGION || 'euw1').trim().toLowerCase();
 const REGIONAL_ROUTING = (process.env.REGIONAL_ROUTING || 'europe').trim().toLowerCase();
-const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '250', 10);
-const MATCHES_PER_PLAYER = Number.parseInt(process.env.MATCHES_PER_PLAYER || '20', 10);
-const MAX_TOTAL_MATCHES = Number.parseInt(process.env.MAX_TOTAL_MATCHES || '3000', 10);
+const REGIONS_CONFIG = (
+  process.env.REGIONS || `${PLATFORM_REGION}:${REGIONAL_ROUTING},kr:asia`
+)
+  .split(',')
+  .map((pair) => {
+    const [platform, regional] = pair.trim().toLowerCase().split(':');
+    return platform && regional ? { platform, regional } : null;
+  })
+  .filter(Boolean);
+const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '900', 10);
+const MATCHES_PER_PLAYER = Number.parseInt(process.env.MATCHES_PER_PLAYER || '30', 10);
+const MAX_TOTAL_MATCHES = Number.parseInt(process.env.MAX_TOTAL_MATCHES || '5000', 10);
 
 const VALID_ROLES = ['TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'];
 const MIN_GAME_DURATION_SECONDS = 300;
@@ -424,6 +433,19 @@ async function saveMatchCache(cacheMap, currentPatchPrefix, previousPatchPrefix)
   return { currentMatches: retainedCurrent, previousMatches: retainedPrevious };
 }
 
+async function fetchLeagueEntries(limiter, platformBase, endpoint, label, limit) {
+  try {
+    console.log(`[RiotAPI] Obteniendo ${label}...`);
+    const data = await limiter.fetchJson(`${platformBase}${endpoint}`);
+    const entries = Array.isArray(data?.entries) ? [...data.entries] : [];
+    entries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+    return typeof limit === 'number' ? entries.slice(0, limit) : entries;
+  } catch (err) {
+    console.warn(`[RiotAPI] No se pudo obtener ${label}:`, err.message);
+    return [];
+  }
+}
+
 async function collectRiotMatches(limiter, currentVersion, previousVersion) {
   const currentPatchPrefix = currentVersion.split('.').slice(0, 2).join('.');
   const previousPatchPrefix = previousVersion
@@ -442,63 +464,120 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
     );
   }
 
-  const platformBase = `https://${PLATFORM_REGION}.api.riotgames.com`;
-  const regionalBase = `https://${REGIONAL_ROUTING}.api.riotgames.com`;
+  const regions = REGIONS_CONFIG.length > 0 ? REGIONS_CONFIG : [{ platform: 'euw1', regional: 'europe' }];
+  const playersPerRegion = Math.max(50, Math.ceil(MAX_PLAYERS / regions.length));
 
-  console.log(`[RiotAPI] Obteniendo liga Challenger en ${PLATFORM_REGION}...`);
-  const challenger = await limiter.fetchJson(
-    `${platformBase}/lol/league/v4/challengerleagues/by-queue/RANKED_SOLO_5x5`
-  );
+  const playerTargets = []; // { puuid, regionalBase }
+  const seenPuuids = new Set();
 
-  let entries = Array.isArray(challenger.entries) ? [...challenger.entries] : [];
-  entries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+  for (const { platform, regional } of regions) {
+    const platformBase = `https://${platform}.api.riotgames.com`;
+    const regionalBase = `https://${regional}.api.riotgames.com`;
 
-  if (entries.length < MAX_PLAYERS) {
-    try {
-      console.log(`[RiotAPI] Complementando con Grandmaster en ${PLATFORM_REGION}...`);
-      const gm = await limiter.fetchJson(
-        `${platformBase}/lol/league/v4/grandmasterleagues/by-queue/RANKED_SOLO_5x5`
-      );
-      const gmEntries = Array.isArray(gm.entries) ? [...gm.entries] : [];
-      gmEntries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
-      entries = entries.concat(gmEntries);
-    } catch (err) {
-      console.warn('[RiotAPI] No se pudo obtener Grandmaster:', err.message);
-    }
-  }
+    // Combinar Challenger + Grandmaster + Master SoloQ + Challenger Flex Competitiva
+    const challengerSolo = await fetchLeagueEntries(
+      limiter,
+      platformBase,
+      '/lol/league/v4/challengerleagues/by-queue/RANKED_SOLO_5x5',
+      `Challenger SoloQ (${platform.toUpperCase()})`,
+      Math.ceil(playersPerRegion * 0.35)
+    );
+    const grandmasterSolo = await fetchLeagueEntries(
+      limiter,
+      platformBase,
+      '/lol/league/v4/grandmasterleagues/by-queue/RANKED_SOLO_5x5',
+      `Grandmaster SoloQ (${platform.toUpperCase()})`,
+      Math.ceil(playersPerRegion * 0.25)
+    );
+    const masterSolo = await fetchLeagueEntries(
+      limiter,
+      platformBase,
+      '/lol/league/v4/masterleagues/by-queue/RANKED_SOLO_5x5',
+      `Master SoloQ (${platform.toUpperCase()})`,
+      Math.ceil(playersPerRegion * 0.25)
+    );
+    const challengerFlex = await fetchLeagueEntries(
+      limiter,
+      platformBase,
+      '/lol/league/v4/challengerleagues/by-queue/RANKED_FLEX_SR',
+      `Challenger Flex Competitiva (${platform.toUpperCase()})`,
+      Math.ceil(playersPerRegion * 0.15)
+    );
 
-  const selectedEntries = entries.slice(0, MAX_PLAYERS);
-  const puuids = [];
+    const combinedEntries = [
+      ...challengerSolo,
+      ...grandmasterSolo,
+      ...masterSolo,
+      ...challengerFlex,
+    ];
 
-  for (const entry of selectedEntries) {
-    if (entry.puuid) {
-      puuids.push(entry.puuid);
-    } else if (entry.summonerId) {
-      try {
-        const sum = await limiter.fetchJson(`${platformBase}/lol/summoner/v4/summoners/${entry.summonerId}`);
-        if (sum?.puuid) puuids.push(sum.puuid);
-      } catch (err) {
-        console.warn('[RiotAPI] Error resolviendo PUUID:', err.message);
+    const regionPlayers = [];
+    for (const entry of combinedEntries) {
+      let puuid = entry.puuid || null;
+      if (!puuid && entry.summonerId) {
+        try {
+          const sum = await limiter.fetchJson(
+            `${platformBase}/lol/summoner/v4/summoners/${entry.summonerId}`
+          );
+          puuid = sum?.puuid || null;
+        } catch (err) {
+          console.warn('[RiotAPI] Error resolviendo PUUID:', err.message);
+        }
+      }
+      if (puuid && !seenPuuids.has(puuid)) {
+        seenPuuids.add(puuid);
+        regionPlayers.push({ puuid, regionalBase });
       }
     }
+
+    console.log(
+      `[RiotAPI] ${regionPlayers.length} jugadores únicos añadidos desde ${platform.toUpperCase()} (Challenger/GM/Master/Flex).`
+    );
+    playerTargets.push(regionPlayers);
   }
 
-  console.log(`[RiotAPI] ${puuids.length} jugadores seleccionados. Obteniendo historiales SoloQ...`);
-  const discoveredIds = new Set();
+  // Intercalar jugadores entre regiones para balancear EUW1 y KR desde el primer bloque
+  const interleavedPlayers = [];
+  let pIdx = 0;
+  while (interleavedPlayers.length < MAX_PLAYERS) {
+    let added = false;
+    for (const regList of playerTargets) {
+      if (pIdx < regList.length) {
+        interleavedPlayers.push(regList[pIdx]);
+        added = true;
+        if (interleavedPlayers.length >= MAX_PLAYERS) break;
+      }
+    }
+    if (!added) break;
+    pIdx += 1;
+  }
 
-  for (const puuid of puuids) {
-    if (discoveredIds.size >= MAX_TOTAL_MATCHES * 1.4) break;
+  console.log(
+    `[RiotAPI] ${interleavedPlayers.length} jugadores totales seleccionados. Obteniendo historiales competitivos...`
+  );
+
+  const remainingCapacity = Math.max(500, MAX_TOTAL_MATCHES - existingCurrentCount);
+  const perPlayerLists = [];
+  const discoveredSet = new Set();
+
+  for (const target of interleavedPlayers) {
+    if (discoveredSet.size >= remainingCapacity * 1.5) break;
     try {
       const ids = await limiter.fetchJson(
-        `${regionalBase}/lol/match/v5/matches/by-puuid/${encodeURIComponent(
-          puuid
-        )}/ids?queue=420&type=ranked&start=0&count=${MATCHES_PER_PLAYER}`
+        `${target.regionalBase}/lol/match/v5/matches/by-puuid/${encodeURIComponent(
+          target.puuid
+        )}/ids?type=ranked&start=0&count=${MATCHES_PER_PLAYER}`
       );
-      if (Array.isArray(ids)) {
+      if (Array.isArray(ids) && ids.length > 0) {
+        const fresh = [];
         for (const id of ids) {
-          if (!cacheMap.has(id)) {
-            discoveredIds.add(id);
+          if (!cacheMap.has(id) && !discoveredSet.has(id)) {
+            discoveredSet.add(id);
+            fresh.push({ matchId: id, regionalBase: target.regionalBase });
           }
+        }
+        if (fresh.length > 0) {
+          perPlayerLists.push(fresh);
         }
       }
     } catch (err) {
@@ -506,23 +585,30 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
     }
   }
 
-  // Ordenar por ID numérico descendente para descargar únicamente las partidas nuevas más recientes primero
-  const newMatchIds = [...discoveredIds]
-    .sort((a, b) => {
-      const na = Number.parseInt(String(a).split('_').pop() || '0', 10);
-      const nb = Number.parseInt(String(b).split('_').pop() || '0', 10);
-      return nb - na;
-    })
-    .slice(0, MAX_TOTAL_MATCHES);
+  // Intercalar (round-robin) para mezclar las partidas más recientes entre todas las regiones y ligas
+  const newMatchQueue = [];
+  let round = 0;
+  while (newMatchQueue.length < MAX_TOTAL_MATCHES) {
+    let pushedInRound = false;
+    for (const list of perPlayerLists) {
+      if (round < list.length) {
+        newMatchQueue.push(list[round]);
+        pushedInRound = true;
+        if (newMatchQueue.length >= MAX_TOTAL_MATCHES) break;
+      }
+    }
+    if (!pushedInRound) break;
+    round += 1;
+  }
 
   console.log(
-    `[RiotAPI] ${cacheMap.size} partidas ya guardadas en caché (se omiten). Descargando ${newMatchIds.length} partidas nuevas...`
+    `[RiotAPI] ${cacheMap.size} partidas ya guardadas en caché (se omiten). Descargando ${newMatchQueue.length} partidas nuevas...`
   );
 
   let newCurrentAdded = 0;
   let newPreviousAdded = 0;
 
-  for (let i = 0; i < newMatchIds.length; i++) {
+  for (let i = 0; i < newMatchQueue.length; i++) {
     if (existingCurrentCount + newCurrentAdded >= MAX_TOTAL_MATCHES) {
       console.log(
         `[RiotAPI] Alcanzado tope de ${MAX_TOTAL_MATCHES} partidas del parche actual (${currentPatchPrefix}).`
@@ -530,7 +616,7 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
       break;
     }
 
-    const matchId = newMatchIds[i];
+    const { matchId, regionalBase } = newMatchQueue[i];
     try {
       const match = await limiter.fetchJson(`${regionalBase}/lol/match/v5/matches/${matchId}`);
       const info = match?.info;
@@ -558,8 +644,12 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
 
     if ((i + 1) % 25 === 0) {
       console.log(
-        `[RiotAPI] Progreso nuevas: ${i + 1}/${newMatchIds.length} (+${newCurrentAdded} actual, +${newPreviousAdded} anterior)`
+        `[RiotAPI] Progreso nuevas: ${i + 1}/${newMatchQueue.length} (+${newCurrentAdded} actual, +${newPreviousAdded} anterior)`
       );
+    }
+
+    if ((i + 1) % 250 === 0) {
+      await saveMatchCache(cacheMap, currentPatchPrefix, previousPatchPrefix);
     }
   }
 
@@ -902,7 +992,7 @@ function aggregateMatches(matches, ddragon) {
     builds: {
       patch: ddragon.version,
       updatedAt: new Date().toISOString(),
-      region: PLATFORM_REGION.toUpperCase(),
+      region: REGIONS_CONFIG.map((r) => r.platform.toUpperCase()).join(' · ') || PLATFORM_REGION.toUpperCase(),
       totalMatchesAnalyzed,
       champions: championsOut,
       compositions,
