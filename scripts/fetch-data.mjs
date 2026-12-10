@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-/**
- * Recolector de datos reales de League of Legends (Data Dragon es_ES + Riot API Match-v5)
- * Genera archivos estáticos en public/data/ sin exponer nunca RIOT_API_KEY en el cliente.
- */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -28,16 +24,18 @@ const REGIONS_CONFIG = (
     return platform && regional ? { platform, regional } : null;
   })
   .filter(Boolean);
-const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '900', 10);
-const MATCHES_PER_PLAYER = Number.parseInt(process.env.MATCHES_PER_PLAYER || '30', 10);
+
+const MAX_PLAYERS = Number.parseInt(process.env.MAX_PLAYERS || '1200', 10);
+const MATCHES_PER_PLAYER = Number.parseInt(process.env.MATCHES_PER_PLAYER || '50', 10);
 const MAX_TOTAL_MATCHES = Number.parseInt(process.env.MAX_TOTAL_MATCHES || '5000', 10);
+const MIN_CURRENT_PATCH_MATCHES = Number.parseInt(process.env.MIN_CURRENT_PATCH_MATCHES || '1500', 10);
+
+const RATE_LIMIT_PER_SEC = Number.parseInt(process.env.RATE_LIMIT_PER_SEC || '18', 10);
+const RATE_LIMIT_PER_2M = Number.parseInt(process.env.RATE_LIMIT_PER_2M || '96', 10);
 
 const VALID_ROLES = ['TOP', 'JUNGLE', 'MIDDLE', 'BOTTOM', 'UTILITY'];
 const MIN_GAME_DURATION_SECONDS = 300;
 
-/**
- * Limpia etiquetas HTML internas de Riot Data Dragon (<stats>, <passive>, <rules>, etc.)
- */
 function stripRiotHtml(raw) {
   if (!raw || typeof raw !== 'string') return '';
   return raw
@@ -60,17 +58,13 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Cola con control estricto de Rate Limits de Riot API:
- * - 20 peticiones / 1 segundo (margen seguro: 18 / 1050ms)
- * - 100 peticiones / 2 minutos (margen seguro: 95 / 121000ms)
- * - Manejo automático de HTTP 429 leyendo Retry-After
- */
 class RiotRateLimiter {
   constructor() {
     this.shortWindow = [];
     this.longWindow = [];
     this.blockedUntil = 0;
+    this.lastRequestAt = 0;
+    this.minSpacingMs = Math.ceil(120_500 / Math.max(1, RATE_LIMIT_PER_2M));
   }
 
   async waitForSlot() {
@@ -81,23 +75,34 @@ class RiotRateLimiter {
         continue;
       }
 
-      this.shortWindow = this.shortWindow.filter((t) => now - t < 1050);
-      this.longWindow = this.longWindow.filter((t) => now - t < 121_000);
+      const sinceLast = now - this.lastRequestAt;
+      if (this.lastRequestAt > 0 && sinceLast < this.minSpacingMs) {
+        await sleep(this.minSpacingMs - sinceLast);
+        continue;
+      }
 
-      if (this.shortWindow.length >= 18) {
+      this.shortWindow = this.shortWindow.filter((t) => now - t < 1050);
+      this.longWindow = this.longWindow.filter((t) => now - t < 120_500);
+
+      if (this.shortWindow.length >= RATE_LIMIT_PER_SEC) {
         const waitMs = 1050 - (now - this.shortWindow[0]) + 40;
         await sleep(Math.max(waitMs, 60));
         continue;
       }
 
-      if (this.longWindow.length >= 95) {
-        const waitMs = 121_000 - (now - this.longWindow[0]) + 100;
-        console.log(`[RateLimit] Esperando ${Math.ceil(waitMs / 1000)}s para respetar 100 req/2m...`);
+      if (this.longWindow.length >= RATE_LIMIT_PER_2M) {
+        const waitMs = 120_500 - (now - this.longWindow[0]) + 100;
+        if (waitMs > 3000) {
+          console.log(
+            `[RateLimit] Esperando ${Math.ceil(waitMs / 1000)}s para respetar ${RATE_LIMIT_PER_2M} req/2m...`
+          );
+        }
         await sleep(Math.max(waitMs, 250));
         continue;
       }
 
       const stamp = Date.now();
+      this.lastRequestAt = stamp;
       this.shortWindow.push(stamp);
       this.longWindow.push(stamp);
       return;
@@ -115,8 +120,8 @@ class RiotRateLimiter {
 
     if (res.status === 429) {
       const retryAfterHeader = res.headers.get('Retry-After');
-      const retrySeconds = Number.parseInt(retryAfterHeader || '10', 10);
-      const pauseMs = (Number.isFinite(retrySeconds) ? retrySeconds : 10) * 1000 + 500;
+      const retrySeconds = Number.parseInt(retryAfterHeader || '5', 10);
+      const pauseMs = (Number.isFinite(retrySeconds) ? retrySeconds : 5) * 1000 + 500;
       console.warn(`[429] Límite alcanzado. Pausando ${Math.ceil(pauseMs / 1000)}s (intento ${attempt})...`);
       this.blockedUntil = Math.max(this.blockedUntil, Date.now() + pauseMs);
       await sleep(pauseMs);
@@ -311,13 +316,10 @@ function deriveArchetype(championIds, ddragonChampions) {
 }
 
 function scoreOption(wins, matches) {
-  // Equilibrio real entre frecuencia y tasa de victoria (Wilson lower-bound light)
   if (matches === 0) return -1;
   const wr = wins / matches;
   return matches * (0.45 + wr * 0.85);
 }
-
-const MIN_CURRENT_PATCH_MATCHES = Number.parseInt(process.env.MIN_CURRENT_PATCH_MATCHES || '1500', 10);
 
 function extractCompactMatch(match, patchPrefix) {
   const info = match.info;
@@ -390,7 +392,6 @@ async function loadPrunedMatchCache(currentPatchPrefix, previousPatchPrefix) {
       }
     }
   } catch {
-    // Sin caché previa todavía
   }
 
   if (totalLoaded > 0) {
@@ -415,7 +416,6 @@ async function saveMatchCache(cacheMap, currentPatchPrefix, previousPatchPrefix)
         .sort((a, b) => (b.gameCreation || 0) - (a.gameCreation || 0))
     : [];
 
-  // Conservar como máximo MAX_TOTAL_MATCHES partidas priorizando parche actual y luego el anterior
   const retainedCurrent = current.slice(0, MAX_TOTAL_MATCHES);
   const remainingSlots = Math.max(0, MAX_TOTAL_MATCHES - retainedCurrent.length);
   const retainedPrevious = previous.slice(0, remainingSlots);
@@ -467,14 +467,13 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
   const regions = REGIONS_CONFIG.length > 0 ? REGIONS_CONFIG : [{ platform: 'euw1', regional: 'europe' }];
   const playersPerRegion = Math.max(50, Math.ceil(MAX_PLAYERS / regions.length));
 
-  const playerTargets = []; // { puuid, regionalBase }
+  const playerTargets = [];
   const seenPuuids = new Set();
 
   for (const { platform, regional } of regions) {
     const platformBase = `https://${platform}.api.riotgames.com`;
     const regionalBase = `https://${regional}.api.riotgames.com`;
 
-    // Combinar Challenger + Grandmaster + Master SoloQ + Challenger Flex Competitiva
     const challengerSolo = await fetchLeagueEntries(
       limiter,
       platformBase,
@@ -536,7 +535,6 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
     playerTargets.push(regionPlayers);
   }
 
-  // Intercalar jugadores entre regiones para balancear EUW1 y KR desde el primer bloque
   const interleavedPlayers = [];
   let pIdx = 0;
   while (interleavedPlayers.length < MAX_PLAYERS) {
@@ -581,11 +579,10 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
         }
       }
     } catch (err) {
-      console.warn(`[RiotAPI] Error obteniendo partidas para PUUID:`, err.message);
+      console.warn('[RiotAPI] Error obteniendo partidas para PUUID:', err.message);
     }
   }
 
-  // Intercalar (round-robin) para mezclar las partidas más recientes entre todas las regiones y ligas
   const newMatchQueue = [];
   let round = 0;
   while (newMatchQueue.length < MAX_TOTAL_MATCHES) {
@@ -648,7 +645,7 @@ async function collectRiotMatches(limiter, currentVersion, previousVersion) {
       );
     }
 
-    if ((i + 1) % 250 === 0) {
+    if ((i + 1) % 50 === 0) {
       await saveMatchCache(cacheMap, currentPatchPrefix, previousPatchPrefix);
     }
   }
@@ -703,10 +700,9 @@ function aggregateMatches(matches, ddragon) {
     champByKey.set(String(c.key), c);
   }
 
-  // Estructuras de agregación
-  const roleStats = new Map(); // `${champId}::${role}` -> bucket
-  const compStats = new Map(); // `TYPE::c1,c2...` -> bucket
-  const champSynergies = new Map(); // champId -> Map(partnerId::partnerRole -> { matches, wins })
+  const roleStats = new Map();
+  const compStats = new Map();
+  const champSynergies = new Map();
 
   let totalMatchesAnalyzed = 0;
 
@@ -726,7 +722,6 @@ function aggregateMatches(matches, ddragon) {
       const champId = champObj.id;
       const win = Boolean(p.win);
 
-      // Equipo para composiciones
       if (!teams.has(p.teamId)) teams.set(p.teamId, []);
       teams.get(p.teamId).push({ champId, role, win });
 
@@ -747,7 +742,6 @@ function aggregateMatches(matches, ddragon) {
       bucket.matches += 1;
       if (win) bucket.wins += 1;
 
-      // Runas
       if (p.runes) {
         const runeSig = JSON.stringify(p.runes);
         const cur = bucket.runePages.get(runeSig) || { matches: 0, wins: 0 };
@@ -756,7 +750,6 @@ function aggregateMatches(matches, ddragon) {
         bucket.runePages.set(runeSig, cur);
       }
 
-      // Hechizos de invocador
       if (p.summoner1Id && p.summoner2Id) {
         const pair = [p.summoner1Id, p.summoner2Id].sort((a, b) => a - b);
         const spellKey = pair.join('-');
@@ -766,7 +759,6 @@ function aggregateMatches(matches, ddragon) {
         bucket.spells.set(spellKey, cur);
       }
 
-      // Objetos (items 0..5 ya filtrados en extractCompactMatch)
       const seenItemsInMatch = new Set();
       for (const itemId of p.items || []) {
         if (!itemId || itemId <= 0 || seenItemsInMatch.has(itemId)) continue;
@@ -789,7 +781,6 @@ function aggregateMatches(matches, ddragon) {
       }
     }
 
-    // Sinergias reales de equipo y composiciones
     for (const members of teams.values()) {
       const byRole = new Map();
       for (const m of members) {
@@ -797,7 +788,6 @@ function aggregateMatches(matches, ddragon) {
       }
       const teamWin = members[0]?.win ?? false;
 
-      // Sinergias individuales por campeón compañero
       for (const a of members) {
         if (!champSynergies.has(a.champId)) champSynergies.set(a.champId, new Map());
         const mapA = champSynergies.get(a.champId);
@@ -816,7 +806,6 @@ function aggregateMatches(matches, ddragon) {
         }
       }
 
-      // Dúos / Tríos / Quintetos reales
       const comboDefs = [
         { type: 'TOP_JUNGLE', label: 'Top + Jungla', roles: ['TOP', 'JUNGLE'] },
         { type: 'MID_JUNGLE', label: 'Mid + Jungla', roles: ['JUNGLE', 'MIDDLE'] },
@@ -847,7 +836,6 @@ function aggregateMatches(matches, ddragon) {
     }
   }
 
-  // Construir salida de campeones
   const championsOut = {};
   for (const c of Object.values(ddragon.champions)) {
     championsOut[c.id] = {
@@ -867,7 +855,6 @@ function aggregateMatches(matches, ddragon) {
     const champOut = championsOut[bucket.champId];
     if (!champOut) continue;
 
-    // Runas ordenadas
     const sortedRunes = [...bucket.runePages.entries()]
       .map(([sig, s]) => ({
         ...JSON.parse(sig),
@@ -880,19 +867,16 @@ function aggregateMatches(matches, ddragon) {
 
     const bestRunes = sortedRunes[0] || null;
 
-    // Hechizos ordenados
     const sortedSpells = [...bucket.spells.values()].sort(
       (a, b) => scoreOption(b.wins, b.matches) - scoreOption(a.wins, a.matches)
     );
     const bestSpells = sortedSpells[0]?.pair || [];
 
-    // Botas ordenadas
     const sortedBoots = [...bucket.boots.values()]
       .sort((a, b) => scoreOption(b.wins, b.matches) - scoreOption(a.wins, a.matches))
       .slice(0, 2)
       .map((x) => x.id);
 
-    // Objetos completos ordenados
     const sortedItems = [...bucket.items.values()].sort(
       (a, b) => scoreOption(b.wins, b.matches) - scoreOption(a.wins, a.matches)
     );
@@ -969,7 +953,6 @@ function aggregateMatches(matches, ddragon) {
       .slice(0, 12);
   }
 
-  // Composiciones globales reales
   const compositions = [...compStats.values()]
     .filter((c) => (c.type === 'QUINTETO' ? c.matches >= 1 : c.matches >= 2))
     .map((c) => ({
@@ -1062,7 +1045,6 @@ async function main() {
   builds.dataPatch = dataPatch;
   builds.usedPreviousPatch = usedPreviousPatch;
 
-  // Limpiar archivos antiguos de detalle de campeones antes de exportar los nuevos
   await fs.rm(CHAMPIONS_DETAIL_DIR, { recursive: true, force: true });
   await fs.mkdir(CHAMPIONS_DETAIL_DIR, { recursive: true });
 
