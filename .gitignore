@@ -7,3 +7,4 @@ coverage/
 .env*
 !.env.example
 .cache/
+public/assets/aistudio/fetch-data_2fcec4db.mjs
